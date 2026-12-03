@@ -1,4 +1,4 @@
-"""Independent hockey JEEDS under three EV scalings, on the pooled five-season roster.
+"""Independent hockey JEEDS under each EV scaling, on the pooled five-season roster.
 
 Every player in the pooled HJEEDS manifest is scored once per shot on an
 effective-sharpness grid (see :mod:`HJEEDS.hockey_ev_normalization`). The
@@ -6,14 +6,18 @@ scalings, and the narrowed 1-10 lambda grid, are read off those curves. The
 sigma grid and shot filter match the pooled run, so ``peak_avg`` reproduces its
 independent JEEDS estimates.
 
-Locally, from the repo root::
+``div_max`` divides blurred xG by its max. Score it in a new directory. The
+finished ``ev_normalization`` estimates stay the peak-above-average baseline:
+``aggregate`` checks that this pass's ``peak_avg`` matches them and reports
+Spearman rank agreement of ``div_max`` against ``peak_avg``.
 
-    OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \\
-    conda run -n skill-estimation python -m HJEEDS.run_hockey_ev_normalization run --workers 7
-    conda run -n skill-estimation python -m HJEEDS.run_hockey_ev_normalization aggregate
+On the cluster, one array task scores one player and a follow-up job aggregates::
 
-Players run in a fixed shuffled order, so a partial run is a random subset of
-the roster. Finished players are skipped on rerun.
+    sbatch run_hockey_ev_normalization.sbatch
+
+Finished players are skipped, so submitting that script again continues the
+roster. Do not point the output directory at the finished peak-above-average
+run: its saved config does not list ``div_max``.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -45,6 +50,8 @@ from HJEEDS.hockey_pipeline import _filter_shot_group, make_hockey_sigma_grid
 DEFAULT_MANIFEST = Path("Data/Hockey/experiments/hjeeds_pooled_20212022_20252026/manifest.json")
 DEFAULT_POOLED_RESULTS = Path("Data/Hockey/experiments/hjeeds_pooled_20212022_20252026/agent_level_results.csv")
 DEFAULT_OUTPUT_DIR = Path("Data/Hockey/experiments/ev_normalization")
+MAX_COMPARISON_OUTPUT_DIR = Path("Data/Hockey/experiments/ev_normalization_max")
+DEFAULT_BASELINE_ESTIMATES = DEFAULT_OUTPUT_DIR / "player_estimates.csv"
 DEFAULT_NUM_SIGMA = 100
 DEFAULT_LOG10_G_BOUNDS = (-5.0, 6.0)
 DEFAULT_NUM_G = 530
@@ -104,19 +111,33 @@ def run_config(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _config_matches(path: Path, config: dict[str, Any]) -> None:
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    keys = ("sigma_grid", "log_g_grid", "reference_sigmas", "scalings", "ev_blur_max_sigma_bins")
+    changed = [key for key in keys if saved.get(key) != config[key]]
+    if changed:
+        raise ValueError(
+            f"{path} was written with different {changed}. Use a new --output-dir or delete the old run."
+        )
+
+
 def _check_config(output_dir: Path, config: dict[str, Any]) -> None:
+    """Refuse to mix grids, and let array tasks create the file once."""
+
     path = output_dir / "run_config.json"
-    if path.exists():
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        keys = ("sigma_grid", "log_g_grid", "reference_sigmas", "scalings", "ev_blur_max_sigma_bins")
-        changed = [key for key in keys if saved.get(key) != config[key]]
-        if changed:
-            raise ValueError(
-                f"{path} was written with different {changed}. Use a new --output-dir or delete the old run."
-            )
-        return
     output_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({**config, "created_at": _now()}, indent=2), encoding="utf-8")
+    if path.exists():
+        _config_matches(path, config)
+        return
+    temporary = output_dir / f"run_config.{os.getpid()}.tmp"
+    temporary.write_text(json.dumps({**config, "created_at": _now()}, indent=2), encoding="utf-8")
+    try:
+        os.link(temporary, path)
+    except FileExistsError:
+        temporary.unlink(missing_ok=True)
+        _config_matches(path, config)
+        return
+    temporary.unlink(missing_ok=True)
 
 
 def player_path(output_dir: Path, player_id: int) -> Path:
@@ -146,6 +167,7 @@ def score_player(
     num_shots = len(situations)
     curves = np.empty((num_shots, sigma_grid.size, log_g_grid.size), dtype=np.float32)
     blurred_gap = np.empty((num_shots, sigma_grid.size), dtype=float)
+    blurred_max = np.empty((num_shots, sigma_grid.size), dtype=float)
     shot_gap = np.empty((num_shots, sigma_grid.size), dtype=float)
     unblurred_gap = np.empty(num_shots, dtype=float)
     raw_max = np.empty(num_shots, dtype=float)
@@ -153,6 +175,7 @@ def score_player(
         result = shot_curves(situation, sigma_grid, log_g_grid)
         curves[index] = result.curves
         blurred_gap[index] = result.blurred_gap
+        blurred_max[index] = result.blurred_max
         shot_gap[index] = result.shot_gap
         unblurred_gap[index] = result.raw_gap
         raw_max[index] = result.raw_max
@@ -160,7 +183,7 @@ def score_player(
     arrays: dict[str, np.ndarray] = {}
     for name, scaling in SCALINGS.items():
         log_lambda_grid = scaling.log_lambda_grid()
-        factor = scaling_factor(scaling, blurred_gap, unblurred_gap[:, None])
+        factor = scaling_factor(scaling, blurred_gap, unblurred_gap[:, None], blurred_max)
         arrays[f"log_lambda_{name}"] = log_lambda_grid
         arrays[f"loglik_{name}"] = scaling_log_likelihood(curves, log_g_grid, np.log(factor), log_lambda_grid)
 
@@ -179,6 +202,7 @@ def score_player(
         raw_gap=unblurred_gap,
         raw_max=raw_max,
         blurred_gap=blurred_gap.astype(np.float32),
+        blurred_max=blurred_max.astype(np.float32),
         shot_gap=shot_gap.astype(np.float32),
         reference_sigmas=sigma_grid[reference_index],
         reference_curves=curves[:, reference_index, :],
@@ -187,6 +211,33 @@ def score_player(
     )
     temporary.replace(destination)
     return {"player_id": player_id, "num_situations": num_shots, "seconds": time.time() - started}
+
+
+def _failure_path(output_dir: Path, player_id: int) -> Path:
+    return output_dir / "failures" / f"player_{int(player_id)}.json"
+
+
+def _record_failure(output_dir: Path, player_id: int, message: str) -> None:
+    path = _failure_path(output_dir, player_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"player_id": int(player_id), "error": message}, indent=2), encoding="utf-8")
+
+
+def _clear_failure(output_dir: Path, player_id: int) -> None:
+    _failure_path(output_dir, player_id).unlink(missing_ok=True)
+
+
+def load_failures(output_dir: Path) -> dict[str, str]:
+    """Per-player errors written by array tasks. Keys are player ids."""
+
+    failure_dir = output_dir / "failures"
+    if not failure_dir.exists():
+        return {}
+    failures: dict[str, str] = {}
+    for path in sorted(failure_dir.glob("player_*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        failures[str(payload["player_id"])] = str(payload["error"])
+    return failures
 
 
 def ordered_players(manifest: dict[str, Any], seed: int) -> list[dict[str, Any]]:
@@ -203,11 +254,17 @@ def run(args: argparse.Namespace) -> int:
     _check_config(args.output_dir, config)
 
     records = ordered_players(manifest, args.shuffle_seed)
-    if args.player_ids:
-        wanted = {int(value) for value in args.player_ids}
-        records = [record for record in records if int(record["player_id"]) in wanted]
-    if args.max_players is not None:
-        records = records[: args.max_players]
+    if args.player_index is not None:
+        index = int(args.player_index)
+        if index < 0 or index >= len(records):
+            raise IndexError(f"player index {index} outside 0..{len(records) - 1}")
+        records = [records[index]]
+    else:
+        if args.player_ids:
+            wanted = {int(value) for value in args.player_ids}
+            records = [record for record in records if int(record["player_id"]) in wanted]
+        if args.max_players is not None:
+            records = records[: args.max_players]
     pending = [
         record
         for record in records
@@ -234,16 +291,17 @@ def run(args: argparse.Namespace) -> int:
             player_id = futures[future]
             try:
                 result = future.result()
+                _clear_failure(args.output_dir, player_id)
                 print(
                     f"[{done}/{len(pending)}] player {player_id}: {result['num_situations']} shots "
                     f"in {result['seconds']:.0f}s (elapsed {(time.time() - started) / 60:.1f} min)",
                     flush=True,
                 )
             except Exception as exc:  # noqa: BLE001
-                failures[player_id] = f"{type(exc).__name__}: {exc}"
-                print(f"[{done}/{len(pending)}] player {player_id} failed: {failures[player_id]}", flush=True)
-    if failures:
-        (args.output_dir / "failed_players.json").write_text(json.dumps(failures, indent=2), encoding="utf-8")
+                message = f"{type(exc).__name__}: {exc}"
+                failures[player_id] = message
+                _record_failure(args.output_dir, player_id, message)
+                print(f"[{done}/{len(pending)}] player {player_id} failed: {message}", flush=True)
     return 1 if failures else 0
 
 
@@ -264,6 +322,8 @@ def estimate_rows(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for result in results:
         sigma_grid = result["sigma_grid"]
         for name in SCALINGS:
+            if f"loglik_{name}" not in result or f"log_lambda_{name}" not in result:
+                continue
             log_likelihood = result[f"loglik_{name}"]
             summary = posterior_summary(log_likelihood, sigma_grid, result[f"log_lambda_{name}"])
             profile = profile_log_likelihood(log_likelihood)
@@ -321,6 +381,90 @@ def roster_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return summary
 
 
+def _spearman(left: np.ndarray, right: np.ndarray) -> float:
+    rank_left = np.argsort(np.argsort(left))
+    rank_right = np.argsort(np.argsort(right))
+    return float(np.corrcoef(rank_left, rank_right)[0, 1])
+
+
+def _median_abs_rank_change(left: np.ndarray, right: np.ndarray) -> float:
+    rank_left = np.argsort(np.argsort(left)).astype(float)
+    rank_right = np.argsort(np.argsort(right)).astype(float)
+    return float(np.median(np.abs(rank_left - rank_right)))
+
+
+def _paired_rows(
+    rows: list[dict[str, Any]],
+    scaling: str,
+    other_rows: list[dict[str, Any]],
+    other_scaling: str,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    other = {
+        int(row["player_id"]): row
+        for row in other_rows
+        if row["scaling"] == other_scaling and row.get("status", "ok") == "ok"
+    }
+    return [
+        (row, other[int(row["player_id"])])
+        for row in rows
+        if row["scaling"] == scaling and row["status"] == "ok" and int(row["player_id"]) in other
+    ]
+
+
+def load_estimate_rows(path: Path) -> list[dict[str, Any]]:
+    """Rows of a ``player_estimates.csv``, with the comparison fields as floats."""
+
+    with path.open(encoding="utf-8") as handle:
+        loaded = []
+        for row in csv.DictReader(handle):
+            parsed: dict[str, Any] = {
+                "player_id": int(row["player_id"]),
+                "scaling": row["scaling"],
+                "status": row.get("status", "ok"),
+            }
+            for field in ("mean_log_lambda", "mean_sigma"):
+                text = row.get(field, "")
+                parsed[field] = float(text) if text not in (None, "") else float("nan")
+            loaded.append(parsed)
+    return loaded
+
+
+def peak_avg_checksum(rows: list[dict[str, Any]], baseline_rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """How far this pass's peak-above-average estimates sit from a saved run."""
+
+    pairs = _paired_rows(rows, "peak_avg", baseline_rows, "peak_avg")
+    if not pairs:
+        return None
+    ours_lambda = np.array([left["mean_log_lambda"] for left, _ in pairs])
+    saved_lambda = np.array([right["mean_log_lambda"] for _, right in pairs])
+    ours_sigma = np.array([left["mean_sigma"] for left, _ in pairs])
+    saved_sigma = np.array([right["mean_sigma"] for _, right in pairs])
+    lambda_gap = np.abs(ours_lambda - saved_lambda)
+    sigma_gap = np.abs(ours_sigma - saved_sigma)
+    return {
+        "players": len(pairs),
+        "max_abs_diff_log_lambda": float(np.max(lambda_gap)),
+        "median_abs_diff_log_lambda": float(np.median(lambda_gap)),
+        "max_abs_diff_sigma": float(np.max(sigma_gap)),
+        "median_abs_diff_sigma": float(np.median(sigma_gap)),
+    }
+
+
+def rank_agreement(rows: list[dict[str, Any]], scaling: str, reference: str = "peak_avg") -> dict[str, Any] | None:
+    """Spearman correlation and median absolute rank change against ``reference``."""
+
+    pairs = _paired_rows(rows, scaling, rows, reference)
+    if len(pairs) < 2:
+        return None
+    agreement = {"players": len(pairs)}
+    for field, label in (("mean_log_lambda", "log_lambda"), ("mean_sigma", "sigma")):
+        left = np.array([row[field] for row, _ in pairs])
+        right = np.array([other[field] for _, other in pairs])
+        agreement[f"spearman_{label}"] = _spearman(left, right)
+        agreement[f"median_abs_rank_change_{label}"] = _median_abs_rank_change(left, right)
+    return agreement
+
+
 def compare_with_pooled(rows: list[dict[str, Any]], pooled_path: Path) -> dict[str, Any] | None:
     if not pooled_path.exists():
         return None
@@ -356,11 +500,15 @@ def aggregate(args: argparse.Namespace) -> int:
         writer = csv.DictWriter(handle, fieldnames=ESTIMATE_FIELDS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+    baseline_rows = load_estimate_rows(args.baseline_estimates) if args.baseline_estimates.exists() else None
     payload = {
         "created_at": _now(),
         "players": len(results),
         "scalings": roster_summary(rows),
         "peak_avg_vs_pooled_run": compare_with_pooled(rows, args.pooled_results),
+        "peak_avg_vs_saved": peak_avg_checksum(rows, baseline_rows) if baseline_rows is not None else None,
+        "div_max_vs_peak_avg": rank_agreement(rows, "div_max"),
+        "failures": load_failures(args.output_dir),
     }
     summary_path = args.output_dir / "summary.json"
     summary_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -376,6 +524,10 @@ def aggregate(args: argparse.Namespace) -> int:
         )
     if payload["peak_avg_vs_pooled_run"]:
         print("peak_avg vs pooled run:", payload["peak_avg_vs_pooled_run"])
+    if payload["peak_avg_vs_saved"]:
+        print("peak_avg vs saved baseline:", payload["peak_avg_vs_saved"])
+    if payload["div_max_vs_peak_avg"]:
+        print("div_max vs peak_avg:", payload["div_max_vs_peak_avg"])
     return 0
 
 
@@ -389,6 +541,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--workers", type=int, default=1)
     run_parser.add_argument("--max-players", type=int, default=None)
     run_parser.add_argument("--player-ids", type=int, nargs="+", default=None)
+    run_parser.add_argument(
+        "--player-index",
+        type=int,
+        default=None,
+        help="Score one player: the index into the shuffled ready roster. Slurm array tasks pass this.",
+    )
     run_parser.add_argument("--num-sigma", type=int, default=DEFAULT_NUM_SIGMA)
     run_parser.add_argument("--num-g", type=int, default=DEFAULT_NUM_G)
     run_parser.add_argument("--log10-g-bounds", type=float, nargs=2, default=DEFAULT_LOG10_G_BOUNDS)
@@ -400,6 +558,7 @@ def build_parser() -> argparse.ArgumentParser:
     aggregate_parser = sub.add_parser("aggregate", help="Posterior summaries for every finished player.")
     aggregate_parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     aggregate_parser.add_argument("--pooled-results", type=Path, default=DEFAULT_POOLED_RESULTS)
+    aggregate_parser.add_argument("--baseline-estimates", type=Path, default=DEFAULT_BASELINE_ESTIMATES)
     aggregate_parser.set_defaults(func=aggregate)
     return parser
 

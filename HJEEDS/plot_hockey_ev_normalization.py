@@ -32,21 +32,32 @@ from HJEEDS.hockey_ev_normalization import (
 )
 from HJEEDS.hockey_synthetic_player import load_donor_situations
 from HJEEDS.run_hockey_ev_normalization import (
+    DEFAULT_BASELINE_ESTIMATES,
     DEFAULT_OUTPUT_DIR,
     DEFAULT_POOLED_RESULTS,
     compare_with_pooled,
     estimate_rows,
+    load_estimate_rows,
     load_player_results,
+    peak_avg_checksum,
+    rank_agreement,
     roster_summary,
 )
 
 
 MAIN_SCALINGS = ("raw", "peak_avg", "restored")
-COLORS = {"raw": "#0072B2", "peak_avg": "#D55E00", "peak_avg_1_10": "#E69F00", "restored": "#009E73"}
+COLORS = {
+    "raw": "#0072B2",
+    "peak_avg": "#D55E00",
+    "peak_avg_1_10": "#E69F00",
+    "div_max": "#CC79A7",
+    "restored": "#009E73",
+}
 SHORT_LABELS = {
     "raw": "No normalization",
     "peak_avg": "Peak-above-average\n(current)",
     "peak_avg_1_10": "Current,\nλ grid 1–10",
+    "div_max": "Divide by max",
     "restored": "Blur shape, raw xG amplitude\n(experimental)",
 }
 FALLBACK_LAMBDAS = {"raw": 1e4, "peak_avg": 3.7, "restored": 10.0}
@@ -426,18 +437,19 @@ def _spearman(a: np.ndarray, b: np.ndarray) -> float:
 
 def plot_scaling_agreement(grouped, path: Path) -> None:
     reference = {row["player_id"]: row for row in grouped.get("peak_avg", [])}
-    others = [name for name in ("raw", "restored", "peak_avg_1_10") if grouped.get(name)]
+    others = [name for name in ("raw", "restored", "peak_avg_1_10", "div_max") if grouped.get(name)]
     figure, axes = plt.subplots(1, len(others), figsize=(5.0 * len(others), 4.5), squeeze=False)
     for axis, name in zip(axes[0], others):
         pairs = [(reference[row["player_id"]]["mean_log_lambda"], row["mean_log_lambda"]) for row in grouped[name] if row["player_id"] in reference]
         x, y = (np.exp(np.array(values)) for values in zip(*pairs))
         axis.scatter(x, y, s=10, color=COLORS[name], alpha=0.7)
-        if name != "peak_avg_1_10":
+        same_scale = name in ("peak_avg_1_10", "div_max")
+        if not same_scale:
             axis.set_yscale("log")
         axis.set_xlabel("player's λ̂ under the current scaling")
         axis.set_ylabel(f"same player's λ̂ under:\n{SHORT_LABELS[name].replace(chr(10), ' ')}")
         axis.set_title(f"Current vs {SHORT_LABELS[name].replace(chr(10), ' ')}\nrank agreement (Spearman) = {_spearman(x, y):.2f}", fontsize=10)
-        if name == "peak_avg_1_10":
+        if same_scale:
             limits = [min(x.min(), y.min()), max(x.max(), y.max())]
             axis.plot(limits, limits, color="black", linewidth=0.8)
     figure.suptitle(
@@ -603,8 +615,18 @@ def make_plots(args: argparse.Namespace) -> int:
     rows = estimate_rows(results)
     grouped = _rows_by_scaling(rows)
     summary = roster_summary(rows)
+    baseline_rows = load_estimate_rows(args.baseline_estimates) if args.baseline_estimates.exists() else None
     (output_dir / "summary.json").write_text(
-        json.dumps({"players": len(results), "scalings": summary, "peak_avg_vs_pooled_run": compare_with_pooled(rows, args.pooled_results)}, indent=2),
+        json.dumps(
+            {
+                "players": len(results),
+                "scalings": summary,
+                "peak_avg_vs_pooled_run": compare_with_pooled(rows, args.pooled_results),
+                "peak_avg_vs_saved": peak_avg_checksum(rows, baseline_rows) if baseline_rows is not None else None,
+                "div_max_vs_peak_avg": rank_agreement(rows, "div_max"),
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
 
@@ -629,6 +651,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--pooled-results", type=Path, default=DEFAULT_POOLED_RESULTS)
+    parser.add_argument("--baseline-estimates", type=Path, default=DEFAULT_BASELINE_ESTIMATES)
     parser.add_argument("--donor", type=int, default=DEFAULT_DONOR, help="Player whose shots illustrate the surfaces.")
     parser.add_argument("--sigma", type=float, default=DEFAULT_SIGMA, help="Execution skill used for the surface figures.")
     parser.add_argument("--skip-surfaces", action="store_true", help="Skip the donor surface figures, which reload shot maps.")

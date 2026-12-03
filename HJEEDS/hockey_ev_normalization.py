@@ -10,6 +10,9 @@ peak-above-average surface ``N``:
     The blurred xG surface itself (``BH_EV_NORMALIZE=0``). Factor: blurred gap.
 ``peak_avg``
     Current production surface ``N``. Factor: 1.
+``div_max``
+    Blurred xG divided by its max. Factor: blurred gap over blurred max, so
+    ``factor * N`` is ``U / max(U)``.
 ``restored``
     Blurred shape with the unblurred xG gap. Factor: ``max - mean`` of the
     raw xG grid, so blur no longer shrinks the scale but tall chances stay tall.
@@ -54,6 +57,7 @@ SCALINGS: dict[str, Scaling] = {
         Scaling("raw", "No normalization (blurred xG)", "blur_gap", (0.0, 7.0), 400),
         Scaling("peak_avg", "Peak-above-average (current)", "one", (-1.0, 3.0), 250),
         Scaling("peak_avg_1_10", "Current, λ grid narrowed to 1–10", "one", (0.0, 1.0), 250),
+        Scaling("div_max", "Divide by blurred max", "gap_over_max", (-1.0, 3.0), 250),
         Scaling("restored", "Blur shape, raw xG amplitude", "raw_gap", (-1.0, 4.0), 300),
     )
 }
@@ -75,13 +79,27 @@ def peak_avg_surface(blurred: np.ndarray, blurred_gap: float) -> np.ndarray:
     return flat
 
 
-def scaling_factor(scaling: Scaling, blurred_gap: np.ndarray, unblurred_gap: np.ndarray) -> np.ndarray:
-    """Multiplier on the peak-above-average surface. Broadcasts over shots and sigma."""
+def scaling_factor(
+    scaling: Scaling,
+    blurred_gap: np.ndarray,
+    unblurred_gap: np.ndarray,
+    blurred_max: np.ndarray | None = None,
+) -> np.ndarray:
+    """Multiplier on the peak-above-average surface. Broadcasts over shots and sigma.
 
-    blurred_gap, unblurred_gap = np.broadcast_arrays(
-        np.asarray(blurred_gap, dtype=float),
-        np.asarray(unblurred_gap, dtype=float),
-    )
+    ``gap_over_max`` needs the blurred peak in ``blurred_max``. The factor is the
+    blurred gap divided by that peak, which turns ``N`` into blurred xG over its max.
+    """
+
+    blurred_gap = np.asarray(blurred_gap, dtype=float)
+    if scaling.factor == "gap_over_max":
+        if blurred_max is None:
+            raise ValueError("gap_over_max requires blurred_max.")
+        blurred_gap, blurred_max = np.broadcast_arrays(blurred_gap, np.asarray(blurred_max, dtype=float))
+        usable = (blurred_gap > _MIN_GAP) & (blurred_max > _MIN_GAP)
+        return np.where(usable, blurred_gap / blurred_max, 1.0)
+
+    blurred_gap, unblurred_gap = np.broadcast_arrays(blurred_gap, np.asarray(unblurred_gap, dtype=float))
     normalized = blurred_gap > _MIN_GAP
     if scaling.factor == "one":
         return np.ones(blurred_gap.shape)
@@ -96,8 +114,16 @@ def fed_surface(scaling: Scaling, utility_grid: np.ndarray, sigma: float, bin_si
     """The surface this scaling hands to ``softmax(lambda * V)``, flattened like the targets."""
 
     blurred = blur_utility(utility_grid, sigma, bin_size).reshape(-1)
-    gap = float(np.max(blurred) - np.mean(blurred))
-    factor = float(scaling_factor(scaling, np.asarray(gap), np.asarray(raw_gap(utility_grid))))
+    peak = float(np.max(blurred))
+    gap = peak - float(np.mean(blurred))
+    factor = float(
+        scaling_factor(
+            scaling,
+            np.asarray(gap),
+            np.asarray(raw_gap(utility_grid)),
+            np.asarray(peak),
+        )
+    )
     return peak_avg_surface(blurred, gap) * factor
 
 
@@ -196,6 +222,7 @@ class ShotCurves:
 
     curves: np.ndarray
     blurred_gap: np.ndarray
+    blurred_max: np.ndarray
     shot_gap: np.ndarray
     raw_gap: float
     raw_max: float
@@ -217,6 +244,7 @@ def shot_curves(situation: HockeySituation, sigma_grid: np.ndarray, log_g_grid: 
 
     curves = np.full((sigma_values.size, sharpness.size), np.nan)
     blurred_gaps = np.full(sigma_values.size, np.nan)
+    blurred_maxes = np.full(sigma_values.size, np.nan)
     shot_gaps = np.full(sigma_values.size, np.nan)
     for index, sigma in enumerate(sigma_values):
         sigma = float(sigma)
@@ -225,14 +253,17 @@ def shot_curves(situation: HockeySituation, sigma_grid: np.ndarray, log_g_grid: 
         blurred = blur_utility(situation.utility_grid, sigma, situation.bin_size).reshape(-1)
         if blurred.size != targets.shape[0] or not np.isfinite(blurred).all():
             continue
-        gap = float(np.max(blurred) - np.mean(blurred))
+        peak = float(np.max(blurred))
+        gap = peak - float(np.mean(blurred))
         surface = peak_avg_surface(blurred, gap)
         blurred_gaps[index] = gap
+        blurred_maxes[index] = peak
         shot_gaps[index] = float(np.max(surface) - surface[nearest])
         curves[index] = softmax_kernel_log_mean(surface, _log_kernel(distances, sigma), sharpness)
     return ShotCurves(
         curves=curves,
         blurred_gap=blurred_gaps,
+        blurred_max=blurred_maxes,
         shot_gap=shot_gaps,
         raw_gap=raw_gap(situation.utility_grid),
         raw_max=float(np.max(situation.utility_grid)),
