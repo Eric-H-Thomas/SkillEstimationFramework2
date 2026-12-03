@@ -335,28 +335,38 @@ def equal_tailed_interval(
     return float(grid[low_index]), float(grid[high_index])
 
 
+def _empty_posterior_summary(status: str) -> dict[str, float | str]:
+    nan = float("nan")
+    return {
+        "status": status,
+        "posterior_mean_sigma": nan,
+        "posterior_sd_sigma": nan,
+        "posterior_sd_log_sigma": nan,
+        "posterior_mean_log_lambda": nan,
+        "posterior_sd_log_lambda": nan,
+        "ci_low_sigma": nan,
+        "ci_high_sigma": nan,
+        "ci_low_log_lambda": nan,
+        "ci_high_log_lambda": nan,
+    }
+
+
 def summarize_posterior(
     log_likelihood_grid: np.ndarray,
     discrete_prior: np.ndarray,
     sigma_grid: np.ndarray,
     log_lambda_grid: np.ndarray,
 ) -> dict[str, float | str]:
-    """Posterior means and the central 95% interval of ``log lambda``.
+    """Posterior means and central 95% intervals for sigma and log lambda.
 
     The normalization matches ``run_hierarchical_estimator``: add ``log prior``
     to the log likelihood on cells where both are usable, then renormalize.
+    ``posterior_sd_sigma`` is in radians. ``posterior_sd_log_sigma`` is the
+    standard deviation of ``log sigma`` under the same marginal.
     """
 
     sigma_values = np.asarray(sigma_grid, dtype=float)
     log_lambda_values = np.asarray(log_lambda_grid, dtype=float)
-    empty = {
-        "status": "no_finite_posterior",
-        "posterior_mean_sigma": float("nan"),
-        "posterior_mean_log_lambda": float("nan"),
-        "posterior_sd_log_lambda": float("nan"),
-        "ci_low_log_lambda": float("nan"),
-        "ci_high_log_lambda": float("nan"),
-    }
     log_likelihood = np.asarray(log_likelihood_grid, dtype=float)
     prior = np.asarray(discrete_prior, dtype=float)
     expected = (sigma_values.size, log_lambda_values.size)
@@ -366,16 +376,14 @@ def summarize_posterior(
             f"{expected}. Received {log_likelihood.shape} and {prior.shape}."
         )
     if np.any(~np.isfinite(prior)) or np.any(prior < 0.0):
-        empty["status"] = "invalid_prior"
-        return empty
+        return _empty_posterior_summary("invalid_prior")
     prior_total = float(np.sum(prior))
     if prior_total <= 0.0 or not np.isfinite(prior_total):
-        empty["status"] = "invalid_prior"
-        return empty
+        return _empty_posterior_summary("invalid_prior")
     prior = prior / prior_total
     support = np.isfinite(log_likelihood) & (prior > 0.0)
     if not np.any(support):
-        return empty
+        return _empty_posterior_summary("no_finite_posterior")
 
     log_posterior = np.full(expected, -np.inf, dtype=float)
     log_posterior[support] = log_likelihood[support] + np.log(prior[support])
@@ -384,18 +392,27 @@ def summarize_posterior(
     unnormalized[support] = np.exp(stabilized[support])
     normalizer = float(np.sum(unnormalized))
     if normalizer <= 0.0 or not np.isfinite(normalizer):
-        return empty
+        return _empty_posterior_summary("no_finite_posterior")
     posterior = unnormalized / normalizer
     marginal_sigma = np.sum(posterior, axis=1)
     marginal_log_lambda = np.sum(posterior, axis=0)
-    mean_sigma, _ = _marginal_mean_sd(sigma_values, marginal_sigma)
+    mean_sigma, sd_sigma = _marginal_mean_sd(sigma_values, marginal_sigma)
+    if np.all(sigma_values > 0.0):
+        _, sd_log_sigma = _marginal_mean_sd(np.log(sigma_values), marginal_sigma)
+    else:
+        sd_log_sigma = float("nan")
     mean_log_lambda, sd_log_lambda = _marginal_mean_sd(log_lambda_values, marginal_log_lambda)
+    ci_low_sigma, ci_high_sigma = equal_tailed_interval(sigma_values, marginal_sigma)
     ci_low, ci_high = equal_tailed_interval(log_lambda_values, marginal_log_lambda)
     return {
         "status": "ok",
         "posterior_mean_sigma": mean_sigma,
+        "posterior_sd_sigma": sd_sigma,
+        "posterior_sd_log_sigma": sd_log_sigma,
         "posterior_mean_log_lambda": mean_log_lambda,
         "posterior_sd_log_lambda": sd_log_lambda,
+        "ci_low_sigma": ci_low_sigma,
+        "ci_high_sigma": ci_high_sigma,
         "ci_low_log_lambda": ci_low,
         "ci_high_log_lambda": ci_high,
     }
